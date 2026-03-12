@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Transcribe audio files using WhisperX with GPU acceleration.
+# Designed for NVIDIA DGX Spark (aarch64 + Blackwell GB10).
+#
+# First run pulls mekopa/whisperx-blackwell and builds a CLI layer (~5 min, once).
+# Set HF_TOKEN in ~/.env for speaker diarization.
+
+IMAGE="whisperx-spark:v5"
+
+# --- Load .env ---
+if [[ -f "$HOME/.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$HOME/.env"
+  set +a
+fi
+
+# --- Usage ---
+usage() {
+  cat <<EOF
+Usage: transcribe [options] <audio_files...>
+
+Options:
+  -m, --model MODEL      Whisper model: tiny, base, small, medium, large-v3
+                          (default: large-v3)
+  -l, --language LANG    Language code: en, de, fr, es, etc. (default: auto-detect)
+  -s, --speakers N       Number of speakers (improves diarization)
+  -f, --force            Re-transcribe even if output already exists
+  -h, --help             Show this help
+
+Examples:
+  transcribe recording.mp3
+  transcribe -l en *.mp3
+  transcribe -m medium --speakers 2 interview.wav
+
+Output:  <audio_dir>/transcripts/ (txt, srt, vtt, tsv, json)
+Token:   set HF_TOKEN in ~/.env for speaker diarization
+         Accept terms at: https://hf.co/pyannote/speaker-diarization-3.1
+                          https://hf.co/pyannote/segmentation-3.0
+EOF
+  exit 0
+}
+
+# --- Parse args ---
+MODEL="large-v3"
+LANGUAGE=""
+NUM_SPEAKERS=""
+FORCE=false
+FILES=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -m|--model)    MODEL="$2"; shift 2 ;;
+    -l|--language) LANGUAGE="$2"; shift 2 ;;
+    -s|--speakers) NUM_SPEAKERS="$2"; shift 2 ;;
+    -f|--force)    FORCE=true; shift ;;
+    -h|--help)     usage ;;
+    -*)            echo "Unknown option: $1" >&2; exit 1 ;;
+    *)             FILES+=("$1"); shift ;;
+  esac
+done
+
+if [[ ${#FILES[@]} -eq 0 ]]; then
+  usage
+fi
+
+# --- Validate files ---
+for f in "${FILES[@]}"; do
+  if [[ ! -f "$f" ]]; then
+    echo "Error: file not found: $f" >&2
+    exit 1
+  fi
+done
+
+# --- HF_TOKEN check ---
+if [[ -z "${HF_TOKEN:-}" ]]; then
+  echo "Note: HF_TOKEN not set. Skipping diarization (no speaker labels)." >&2
+  echo "  To enable: set HF_TOKEN in ~/.env and accept model terms." >&2
+  echo ""
+fi
+
+# --- Build image on first run ---
+if ! docker image inspect "$IMAGE" &>/dev/null; then
+  echo "==> First run: building WhisperX image for DGX Spark..."
+  echo "==> This pulls ~15 GB and adds a thin CLI layer (one time only)."
+  echo ""
+
+  # Encode the Python CLI wrapper as base64 to embed cleanly in the Dockerfile.
+  WRAPPER_B64=$(base64 -w0 << 'PYEOF'
+#!/usr/bin/env python3
+"""WhisperX CLI wrapper with Blackwell runtime patches."""
+import sys
+import re
+import logging
+
+# --- Patch Lightning: the whisperx VAD checkpoint was saved with Lightning
+# v1.5.4. Lightning auto-migrates it in memory on load, which is fine, but
+# logs an info-level nag to re-save it. We can't re-save it because whisperx
+# validates the file's SHA256 hash. Raising the log level is the correct fix.
+logging.getLogger("pytorch_lightning.utilities.migration").setLevel(logging.WARNING)
+logging.getLogger("lightning_fabric.utilities.migration").setLevel(logging.WARNING)
+
+# --- Patch 1: torch.load must use weights_only=False ---
+import torch
+
+# --- Patch TF32: disable AFTER CUDA init so the flag sticks ---
+# PyTorch enables TF32 by default for compute cap >= 8.0. The flag is
+# C++ backed state that can reset during CUDA init, so we must init first.
+if torch.cuda.is_available():
+    torch.cuda.init()
+torch.backends.cuda.matmul.allow_tf32 = False
+torch.backends.cudnn.allow_tf32 = False
+
+_orig_load = torch.load
+
+
+def _patched_load(*args, **kwargs):
+    kwargs["weights_only"] = False
+    return _orig_load(*args, **kwargs)
+
+
+torch.load = _patched_load
+
+# --- Patch 2: NVIDIA's torch version string is not valid semver ---
+import semver.version
+
+_orig_parse = semver.version.VersionInfo.parse
+
+
+@classmethod
+def _patched_parse(cls, version):
+    if isinstance(version, str) and "a0+" in version:
+        version = re.sub(r"(\d+\.\d+\.\d+)a0\+", r"\1-alpha.0+", version)
+    elif isinstance(version, str) and "a0" in version:
+        version = re.sub(r"(\d+\.\d+\.\d+)a0", r"\1-alpha.0", version)
+    return _orig_parse.__func__(cls, version)
+
+
+semver.version.VersionInfo.parse = _patched_parse
+
+# --- Patch 3: torchaudio API shims for pyannote.audio 3.3.2 ---
+import torchaudio
+from typing import NamedTuple
+
+
+class AudioMetaData(NamedTuple):
+    sample_rate: int
+    num_frames: int
+    num_channels: int
+
+
+def list_audio_backends():
+    return ["ffmpeg", "sox", "sox_io"]
+
+
+if not hasattr(torchaudio, "AudioMetaData"):
+    torchaudio.AudioMetaData = AudioMetaData
+if not hasattr(torchaudio, "list_audio_backends"):
+    torchaudio.list_audio_backends = list_audio_backends
+
+# --- Run whisperx CLI ---
+sys.argv[0] = "whisperx"
+from whisperx.transcribe import cli
+
+cli()
+PYEOF
+  )
+
+  docker build -t "$IMAGE" - <<DOCKERFILE
+FROM mekopa/whisperx-blackwell:latest
+RUN echo "$WRAPPER_B64" | base64 -d > /usr/local/bin/whisperx-cli && chmod +x /usr/local/bin/whisperx-cli
+ENTRYPOINT ["whisperx-cli"]
+DOCKERFILE
+
+  echo ""
+  echo "==> Image built successfully."
+  echo ""
+fi
+
+# --- Extra args (shared across files) ---
+EXTRA_ARGS=()
+if [[ -n "$LANGUAGE" ]]; then
+  EXTRA_ARGS+=(--language "$LANGUAGE")
+fi
+if [[ -n "${HF_TOKEN:-}" ]]; then
+  EXTRA_ARGS+=(--diarize --hf_token "$HF_TOKEN")
+  if [[ -n "$NUM_SPEAKERS" ]]; then
+    EXTRA_ARGS+=(--min_speakers "$NUM_SPEAKERS" --max_speakers "$NUM_SPEAKERS")
+  fi
+fi
+
+# --- Helper: format seconds as human-readable duration ---
+fmt_duration() {
+  local secs=$1
+  if (( secs >= 3600 )); then
+    printf '%dh%02dm%02ds' $((secs/3600)) $((secs%3600/60)) $((secs%60))
+  elif (( secs >= 60 )); then
+    printf '%dm%02ds' $((secs/60)) $((secs%60))
+  else
+    printf '%ds' "$secs"
+  fi
+}
+
+# --- Process each file ---
+TOTAL=${#FILES[@]}
+COUNT=0
+SKIPPED=0
+FAILED=()
+OVERALL_START=$SECONDS
+
+for f in "${FILES[@]}"; do
+  COUNT=$((COUNT + 1))
+  AUDIO_ABS=$(realpath "$f")
+  AUDIO_DIR=$(dirname "$AUDIO_ABS")
+  AUDIO_BASENAME=$(basename "$AUDIO_ABS")
+  AUDIO_STEM="${AUDIO_BASENAME%.*}"
+  OUTPUT_DIR="$AUDIO_DIR/transcripts"
+
+  mkdir -p "$OUTPUT_DIR"
+
+  # Skip if already transcribed (check for .txt output)
+  if [[ "$FORCE" == false && -f "$OUTPUT_DIR/$AUDIO_STEM.txt" ]]; then
+    echo "==> [$COUNT/$TOTAL] Skipping: $AUDIO_BASENAME (already transcribed)"
+    SKIPPED=$((SKIPPED + 1))
+    continue
+  fi
+
+  echo "==> [$COUNT/$TOTAL] $AUDIO_BASENAME"
+  echo "    Model:    $MODEL"
+  echo "    Language: ${LANGUAGE:-auto-detect}"
+  if [[ -n "${HF_TOKEN:-}" ]]; then
+    echo "    Diarize:  yes (speakers: ${NUM_SPEAKERS:-auto})"
+  else
+    echo "    Diarize:  no"
+  fi
+  echo "    Output:  $OUTPUT_DIR"
+  echo ""
+
+  FILE_START=$SECONDS
+
+  if docker run --rm --gpus all \
+    --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
+    -v "$AUDIO_DIR":/audio:ro \
+    -v "$OUTPUT_DIR":/output \
+    -e PYTHONUNBUFFERED=1 \
+    -e HF_TOKEN="${HF_TOKEN:-}" \
+    "$IMAGE" \
+    /audio/"$AUDIO_BASENAME" \
+    --model "$MODEL" \
+    --device cuda \
+    --compute_type float16 \
+    --output_dir /output \
+    --output_format all \
+    "${EXTRA_ARGS[@]}"; then
+    echo ""
+    echo "==> [$COUNT/$TOTAL] Done: $AUDIO_BASENAME ($(fmt_duration $((SECONDS - FILE_START))))"
+  else
+    echo ""
+    echo "==> [$COUNT/$TOTAL] FAILED: $AUDIO_BASENAME (after $(fmt_duration $((SECONDS - FILE_START))))" >&2
+    FAILED+=("$AUDIO_BASENAME")
+  fi
+  echo ""
+done
+
+TOTAL_ELAPSED=$((SECONDS - OVERALL_START))
+
+# --- Summary ---
+PROCESSED=$((TOTAL - SKIPPED - ${#FAILED[@]}))
+if [[ ${#FAILED[@]} -gt 0 ]]; then
+  echo "==> Done in $(fmt_duration $TOTAL_ELAPSED): $PROCESSED transcribed, $SKIPPED skipped, ${#FAILED[@]} failed."
+  echo "    Failed files:"
+  for f in "${FAILED[@]}"; do
+    echo "      - $f"
+  done
+  exit 1
+elif [[ $SKIPPED -eq $TOTAL ]]; then
+  echo "==> All $TOTAL file(s) already transcribed. Use --force to redo."
+else
+  echo "==> Done in $(fmt_duration $TOTAL_ELAPSED): $PROCESSED transcribed, $SKIPPED skipped."
+fi

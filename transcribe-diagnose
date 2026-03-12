@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Diagnose GPU acceleration for the whisperx-spark container.
+
+IMAGE="whisperx-spark:v5"
+
+if ! docker image inspect "$IMAGE" &>/dev/null; then
+  echo "Error: image $IMAGE not found. Run transcribe first to build it." >&2
+  exit 1
+fi
+
+echo "==> Running GPU diagnostics inside $IMAGE"
+echo ""
+
+docker run --rm --gpus all --ipc=host \
+  --entrypoint python3 \
+  -e PYTHONUNBUFFERED=1 \
+  "$IMAGE" -c "
+import torch
+print('=== PyTorch ===')
+print(f'CUDA available: {torch.cuda.is_available()}')
+if torch.cuda.is_available():
+    torch.cuda.init()
+    print(f'GPU: {torch.cuda.get_device_name(0)}')
+    # Check real vs spoofed compute capability
+    real_cap = torch.cuda.get_device_capability(0)
+    print(f'Compute capability (reported): sm_{real_cap[0]}{real_cap[1]}')
+    # Quick matmul to confirm GPU compute works
+    import time
+    a = torch.randn(2048, 2048, device='cuda', dtype=torch.float16)
+    torch.cuda.synchronize()
+    start = time.time()
+    for _ in range(50):
+        c = a @ a
+    torch.cuda.synchronize()
+    elapsed = time.time() - start
+    print(f'GPU matmul test (50x 2048x2048 fp16): {elapsed:.3f}s')
+    print(f'GPU memory allocated: {torch.cuda.memory_allocated()/1e6:.0f} MB')
+else:
+    print('ERROR: CUDA not available in PyTorch!')
+
+print()
+print('=== CTranslate2 ===')
+import ctranslate2
+print(f'Version: {ctranslate2.__version__}')
+for device in ['cpu', 'cuda']:
+    try:
+        types = ctranslate2.get_supported_compute_types(device)
+        print(f'{device} compute types: {types}')
+    except Exception as e:
+        print(f'{device}: NOT supported ({e})')
+
+print()
+print('=== faster-whisper (tiny model, quick load test) ===')
+from faster_whisper import WhisperModel
+import time
+for device in ['cuda', 'cpu']:
+    ctype = 'float16' if device == 'cuda' else 'int8'
+    print(f'Loading tiny model on {device} ({ctype})...', end=' ', flush=True)
+    try:
+        start = time.time()
+        model = WhisperModel('tiny', device=device, compute_type=ctype)
+        print(f'OK ({time.time()-start:.1f}s)')
+        del model
+    except Exception as e:
+        print(f'FAILED: {e}')
+
+print()
+print('=== nvidia-smi (from inside container) ===')
+import subprocess
+subprocess.run(['nvidia-smi', '--query-gpu=name,driver_version,compute_cap,memory.total,memory.used', '--format=csv,noheader'], check=False)
+"

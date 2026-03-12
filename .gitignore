@@ -1,0 +1,8 @@
+*.mp3
+*.wav
+*.m4a
+*.flac
+*.ogg
+*.opus
+transcripts/
+.env
