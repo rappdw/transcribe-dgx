@@ -2,8 +2,10 @@
 set -euo pipefail
 
 # Diagnose GPU acceleration for the whisperx-spark container.
+# Pass an audio file to run a CPU vs GPU transcription benchmark.
 
 IMAGE="whisperx-spark:v5"
+AUDIO_FILE="${1:-}"
 
 if ! docker image inspect "$IMAGE" &>/dev/null; then
   echo "Error: image $IMAGE not found. Run transcribe first to build it." >&2
@@ -13,21 +15,31 @@ fi
 echo "==> Running GPU diagnostics inside $IMAGE"
 echo ""
 
+# --- Mount audio file if provided ---
+MOUNT_ARGS=()
+BENCH_AUDIO=""
+if [[ -n "$AUDIO_FILE" && -f "$AUDIO_FILE" ]]; then
+  AUDIO_ABS=$(realpath "$AUDIO_FILE")
+  AUDIO_DIR=$(dirname "$AUDIO_ABS")
+  AUDIO_BASENAME=$(basename "$AUDIO_ABS")
+  MOUNT_ARGS=(-v "$AUDIO_DIR":/audio:ro)
+  BENCH_AUDIO="/audio/$AUDIO_BASENAME"
+fi
+
 docker run --rm --gpus all --ipc=host \
   --entrypoint python3 \
   -e PYTHONUNBUFFERED=1 \
+  "${MOUNT_ARGS[@]}" \
   "$IMAGE" -c "
-import torch
+import torch, time, sys
+
 print('=== PyTorch ===')
 print(f'CUDA available: {torch.cuda.is_available()}')
 if torch.cuda.is_available():
     torch.cuda.init()
     print(f'GPU: {torch.cuda.get_device_name(0)}')
-    # Check real vs spoofed compute capability
     real_cap = torch.cuda.get_device_capability(0)
     print(f'Compute capability (reported): sm_{real_cap[0]}{real_cap[1]}')
-    # Quick matmul to confirm GPU compute works
-    import time
     a = torch.randn(2048, 2048, device='cuda', dtype=torch.float16)
     torch.cuda.synchronize()
     start = time.time()
@@ -36,7 +48,6 @@ if torch.cuda.is_available():
     torch.cuda.synchronize()
     elapsed = time.time() - start
     print(f'GPU matmul test (50x 2048x2048 fp16): {elapsed:.3f}s')
-    print(f'GPU memory allocated: {torch.cuda.memory_allocated()/1e6:.0f} MB')
 else:
     print('ERROR: CUDA not available in PyTorch!')
 
@@ -52,12 +63,11 @@ for device in ['cpu', 'cuda']:
         print(f'{device}: NOT supported ({e})')
 
 print()
-print('=== faster-whisper (tiny model, quick load test) ===')
+print('=== faster-whisper model loading ===')
 from faster_whisper import WhisperModel
-import time
-for device in ['cuda', 'cpu']:
-    ctype = 'float16' if device == 'cuda' else 'int8'
-    print(f'Loading tiny model on {device} ({ctype})...', end=' ', flush=True)
+
+for device, ctype in [('cuda', 'float16'), ('cpu', 'float32')]:
+    print(f'Loading tiny on {device} ({ctype})...', end=' ', flush=True)
     try:
         start = time.time()
         model = WhisperModel('tiny', device=device, compute_type=ctype)
@@ -67,7 +77,72 @@ for device in ['cuda', 'cpu']:
         print(f'FAILED: {e}')
 
 print()
-print('=== nvidia-smi (from inside container) ===')
+print('=== nvidia-smi ===')
 import subprocess
 subprocess.run(['nvidia-smi', '--query-gpu=name,driver_version,compute_cap,memory.total,memory.used', '--format=csv,noheader'], check=False)
+
+# --- Benchmark: CPU vs GPU transcription ---
+audio_path = '$BENCH_AUDIO'
+if not audio_path:
+    print()
+    print('=== Benchmark ===')
+    print('Pass an audio file to run CPU vs GPU comparison:')
+    print('  ./transcribe-diagnose recording.mp3')
+    sys.exit(0)
+
+print()
+print('=== Benchmark: CPU vs GPU transcription ===')
+print(f'Audio: {audio_path}')
+print()
+
+# Get audio duration
+import wave, contextlib, struct
+try:
+    result = subprocess.run(
+        ['ffprobe', '-v', 'quiet', '-show_entries', 'format=duration',
+         '-of', 'default=noprint_wrappers=1:nokey=1', audio_path],
+        capture_output=True, text=True, check=True
+    )
+    audio_duration = float(result.stdout.strip())
+    print(f'Audio duration: {audio_duration:.1f}s ({audio_duration/60:.1f} min)')
+except Exception:
+    audio_duration = None
+    print('Audio duration: unknown (ffprobe failed)')
+
+print()
+
+for device, ctype, label in [('cuda', 'float16', 'GPU'), ('cpu', 'float32', 'CPU')]:
+    print(f'--- {label} ({device}, {ctype}) ---')
+    print(f'Loading model...', end=' ', flush=True)
+    start_load = time.time()
+    try:
+        model = WhisperModel('tiny', device=device, compute_type=ctype)
+    except Exception as e:
+        print(f'FAILED: {e}')
+        continue
+    load_time = time.time() - start_load
+    print(f'{load_time:.1f}s')
+
+    print(f'Transcribing...', end=' ', flush=True)
+    start_tx = time.time()
+    segments, info = model.transcribe(audio_path, beam_size=5)
+    # Must consume the generator to actually run inference
+    text_len = 0
+    for seg in segments:
+        text_len += len(seg.text)
+    tx_time = time.time() - start_tx
+    print(f'{tx_time:.1f}s')
+
+    if audio_duration:
+        ratio = audio_duration / tx_time
+        print(f'Speed: {ratio:.1f}x realtime')
+    print(f'Transcribed chars: {text_len}')
+    del model
+    if device == 'cuda':
+        torch.cuda.empty_cache()
+    print()
+
+if audio_duration:
+    print('If GPU and CPU speeds are similar, GPU inference is not working.')
+    print('GPU should be 5-20x faster than CPU on this hardware.')
 "
